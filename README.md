@@ -2,6 +2,16 @@
 
 A local-first batch audio preparation workstation for browser and desktop.
 
+## Try the web app
+
+After GitHub Pages is enabled and the deployment workflow succeeds, open:
+
+https://ittou-composer.github.io/MixPreparation/
+
+The site is built and deployed automatically whenever changes are pushed to `main`.
+
+One-time setup: open **Settings → Pages** in this repository and set **Build and deployment → Source** to **GitHub Actions**. Then open the **Actions** tab and wait for **Deploy MixPreparation to GitHub Pages** to finish.
+
 ## Platforms
 
 - **Browser:** Vite + React. Audio files are decoded and processed locally in the browser; no upload service is used.
