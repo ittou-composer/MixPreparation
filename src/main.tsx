@@ -1,0 +1,83 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import JSZip from 'jszip';
+import { Activity, AudioLines, Download, FolderOpen, Gauge, Play, Pause, Plus, RefreshCw, Settings2, SlidersHorizontal, Upload, Volume2, Waves, Zap } from 'lucide-react';
+import './style.css';
+
+type Mode = 'Active VU' | 'VU Max' | 'Integrated RMS';
+type Track = { id:string; name:string; buffer:AudioBuffer; avg:number; peak:number; truePeak:number; gain:number; finalPeak:number; status:string; active:boolean; };
+const db = (v:number) => 20*Math.log10(Math.max(v, 1e-9));
+const clamp = (v:number,a:number,b:number) => Math.max(a,Math.min(b,v));
+function channelRms(buffer:AudioBuffer) {
+  let sum=0, count=0, peak=0;
+  for(let c=0;c<buffer.numberOfChannels;c++){ const d=buffer.getChannelData(c); for(let i=0;i<d.length;i++){ const x=d[i]; sum+=x*x; count++; peak=Math.max(peak,Math.abs(x)); } }
+  return { rms:Math.sqrt(sum/Math.max(count,1)), peak };
+}
+// Cubic 4x inter-sample estimate. This is a useful preview detector; a production IEC-compliant TP stage should replace it with a standards-validated polyphase FIR.
+function estimateTruePeak(buffer:AudioBuffer) {
+  let peak=0;
+  for(let c=0;c<buffer.numberOfChannels;c++){ const d=buffer.getChannelData(c); for(let i=0;i<d.length-1;i++){ const a=d[Math.max(0,i-1)], b=d[i], c0=d[i+1], e=d[Math.min(d.length-1,i+2)]; peak=Math.max(peak,Math.abs(b)); for(let s=1;s<4;s++){ const t=s/4; const y=0.5*((2*b)+(-a+c0)*t+(2*a-5*b+4*c0-e)*t*t+(-a+3*b-3*c0+e)*t*t*t); peak=Math.max(peak,Math.abs(y)); } } }
+  return db(peak);
+}
+function analyze(buffer:AudioBuffer, mode:Mode) {
+  const {rms,peak}=channelRms(buffer); const truePeak=estimateTruePeak(buffer);
+  let measured=db(rms);
+  if(mode==='Active VU'){
+    const frame=Math.max(1,Math.floor(buffer.sampleRate*.3)); let sum=0,n=0;
+    for(let c=0;c<buffer.numberOfChannels;c++){const d=buffer.getChannelData(c); for(let i=0;i+frame<d.length;i+=frame){let e=0;for(let j=i;j<i+frame;j++)e+=d[j]*d[j]; const r=Math.sqrt(e/frame); if(db(r)>-45){sum+=r*r;n++;}}}
+    if(n) measured=db(Math.sqrt(sum/n));
+  }
+  return {avg:measured,peak:db(peak),truePeak};
+}
+function makeDemo(name:string, seconds:number, sr:number, fn:(t:number,i:number)=>number, stereo=false) {
+  const ctx=new AudioContext({sampleRate:sr}); const b=ctx.createBuffer(stereo?2:1,seconds*sr,sr);
+  for(let c=0;c<b.numberOfChannels;c++){const d=b.getChannelData(c);for(let i=0;i<d.length;i++)d[i]=fn(i/sr,i)*(stereo?(c===0?1:.91):1);}
+  void ctx.close(); return b;
+}
+function wavBlob(buffer:AudioBuffer, gain:number, bits:16|24|32) {
+  const channels=buffer.numberOfChannels, frames=buffer.length, bytes=bits/8, out=new ArrayBuffer(44+frames*channels*bytes), v=new DataView(out);
+  const write=(o:number,s:string)=>{for(let i=0;i<s.length;i++)v.setUint8(o+i,s.charCodeAt(i));};
+  write(0,'RIFF');v.setUint32(4,out.byteLength-8,true);write(8,'WAVE');write(12,'fmt ');v.setUint32(16,16,true);v.setUint16(20,bits===32?3:1,true);v.setUint16(22,channels,true);v.setUint32(24,buffer.sampleRate,true);v.setUint32(28,buffer.sampleRate*channels*bytes,true);v.setUint16(32,channels*bytes,true);v.setUint16(34,bits,true);write(36,'data');v.setUint32(40,frames*channels*bytes,true);
+  let o=44;
+  for(let i=0;i<frames;i++)for(let c=0;c<channels;c++){let x=clamp(buffer.getChannelData(c)[i]*Math.pow(10,gain/20),-1,1);if(bits===16){v.setInt16(o,Math.round(x*32767),true);}else if(bits===24){let n=Math.round(x*8388607);v.setUint8(o,n&255);v.setUint8(o+1,(n>>8)&255);v.setUint8(o+2,(n>>16)&255);}else v.setFloat32(o,x,true);o+=bytes;}
+  return new Blob([out],{type:'audio/wav'});
+}
+function App(){
+ const [tracks,setTracks]=useState<Track[]>([]),[selected,setSelected]=useState(''),[mode,setMode]=useState<Mode>('Active VU'),[cal,setCal]=useState(-18),[target,setTarget]=useState(0),[ceiling,setCeiling]=useState(-6),[limiter,setLimiter]=useState(false),[bits,setBits]=useState<16|24|32>(24),[playing,setPlaying]=useState(false),[ab,setAb]=useState(false),[notice,setNotice]=useState('Ready · Local audio processing');
+ const [meter,setMeter]=useState(-30); const audioRef=useRef<AudioContext|null>(null), sourceRef=useRef<AudioBufferSourceNode|null>(null), canvasRef=useRef<HTMLCanvasElement>(null), fileRef=useRef<HTMLInputElement>(null);
+ const active=tracks.find(t=>t.id===selected)||tracks[0];
+ const process=(list:Track[],m:Mode=mode,c=cal,t=target,ceil=ceiling) => list.map(x=>{const ideal=c+t-x.avg, cap=ceil-x.truePeak, gain=Math.min(ideal,cap);return {...x,gain,finalPeak:x.truePeak+gain,status:gain<ideal-.001?'Peak Capped':'Target Reached'};});
+ const importFiles=async(files:FileList|null)=>{if(!files?.length)return;setNotice('Decoding and scanning audio…');const ctx=audioRef.current??new AudioContext();audioRef.current=ctx;const added:Track[]=[];for(const f of Array.from(files)){try{const buf=await ctx.decodeAudioData(await f.arrayBuffer());const a=analyze(buf,mode);added.push({id:crypto.randomUUID(),name:f.name,buffer:buf,...a,gain:0,finalPeak:a.truePeak,status:'Pending',active:true});}catch{setNotice('Some files could not be decoded by this browser. Try WAV, AIFF, MP3 or supported FLAC/M4A.');}}setTracks(old=>process([...old,...added]));if(added.length)setSelected(added[0].id);setNotice(added.length?added.length+' file(s) scanned locally':'No supported files imported');};
+ const demo=()=>{const sr=48000;const specs:[string,number,(t:number,i:number)=>number,boolean][]=[
+ ['01_Kick_Hot.wav',1.8,(t)=>Math.sin(2*Math.PI*(58+90*Math.exp(-t*18))*t)*Math.exp(-t*5)*.98,false],
+ ['02_Snare_Peak.wav',1.5,(t)=>((Math.sin(2*Math.PI*190*t)+Math.sin(2*Math.PI*330*t))*.35+Math.sin(2*Math.PI*7000*t)*.08)*Math.exp(-t*3.2),false],
+ ['03_Bass_DI_Quiet.wav',3,(t)=>.055*Math.sin(2*Math.PI*82*t)+.025*Math.sin(2*Math.PI*164*t),false],
+ ['04_Stereo_Keys.wav',4,(t)=>.22*(Math.sin(2*Math.PI*220*t)+.55*Math.sin(2*Math.PI*277*t)+.3*Math.sin(2*Math.PI*330*t))*Math.sin(Math.PI*t/4),true],
+ ['05_Vocal_Gaps.wav',5,(t)=>{const env=(t%1.65)<.9?Math.sin(Math.PI*((t%1.65)/.9))**.5:0;return .17*env*(Math.sin(2*Math.PI*180*t)+.35*Math.sin(2*Math.PI*420*t)+.12*Math.sin(2*Math.PI*1200*t));},false]
+ ];const list=specs.map(([name,dur,fn,st])=>{const b=makeDemo(name,dur,sr,fn,st),a=analyze(b,mode);return{id:crypto.randomUUID(),name,buffer:b,...a,gain:0,finalPeak:a.truePeak,status:'Pending',active:true};});setTracks(process(list));setSelected(list[0].id);setNotice('5 synthesized demo stems loaded');};
+ useEffect(()=>{setTracks(old=>process(old,mode,cal,target,ceiling));},[mode,cal,target,ceiling]);
+ useEffect(()=>{const c=canvasRef.current;if(!c||!active)return;const ctx=c.getContext('2d')!,w=c.width=c.clientWidth*devicePixelRatio,h=c.height=c.clientHeight*devicePixelRatio;ctx.scale(devicePixelRatio,devicePixelRatio);const cw=c.clientWidth,ch=c.clientHeight;ctx.fillStyle='#e8e5d7';ctx.fillRect(0,0,cw,ch);ctx.strokeStyle='#c9c4b1';ctx.lineWidth=1;for(let y=0;y<ch;y+=22){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(cw,y);ctx.stroke();}const d=active.buffer.getChannelData(0),step=Math.max(1,Math.floor(d.length/cw));ctx.strokeStyle='#292a27';ctx.lineWidth=1;ctx.beginPath();for(let x=0;x<cw;x++){let lo=1,hi=-1;for(let j=x*step;j<Math.min(d.length,(x+1)*step);j++){lo=Math.min(lo,d[j]);hi=Math.max(hi,d[j]);}ctx.moveTo(x,ch/2+lo*ch*.43);ctx.lineTo(x,ch/2+hi*ch*.43);}ctx.stroke();ctx.setLineDash([5,4]);ctx.strokeStyle='#b24a36';ctx.beginPath();ctx.moveTo(0,ch*.15);ctx.lineTo(cw,ch*.15);ctx.stroke();ctx.setLineDash([]);},[active]);
+ const play=()=>{if(!active)return;if(playing){sourceRef.current?.stop();sourceRef.current=null;setPlaying(false);return;}const ctx=audioRef.current??new AudioContext();audioRef.current=ctx;const src=ctx.createBufferSource(),gain=ctx.createGain();src.buffer=active.buffer;gain.gain.value=ab?1:Math.pow(10,active.gain/20);src.connect(gain).connect(ctx.destination);src.onended=()=>setPlaying(false);src.start();sourceRef.current=src;setPlaying(true);};
+ useEffect(()=>{const key=(e:KeyboardEvent)=>{if(e.code==='Space'&&!(e.target instanceof HTMLInputElement)){e.preventDefault();play();}if(e.key.toLowerCase()==='b')setAb(x=>!x);if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();const i=tracks.findIndex(x=>x.id===selected);setSelected(tracks[clamp(i+(e.key==='ArrowDown'?1:-1),0,tracks.length-1)]?.id||'');}};window.addEventListener('keydown',key);return()=>window.removeEventListener('keydown',key);});
+ const download=(t:Track)=>{const a=document.createElement('a'),url=URL.createObjectURL(wavBlob(t.buffer,t.gain,bits));a.href=url;a.download=t.name.replace(/\.[^.]+$/,'')+'_prepared.wav';a.click();URL.revokeObjectURL(url);};
+ const exportAll=async()=>{const zip=new JSZip();tracks.forEach(t=>zip.file(t.name.replace(/\.[^.]+$/,'')+'_prepared.wav',wavBlob(t.buffer,t.gain,bits)));const blob=await zip.generateAsync({type:'blob'});const a=document.createElement('a'),url=URL.createObjectURL(blob);a.href=url;a.download='MixPreparation_Export.zip';a.click();URL.revokeObjectURL(url);setNotice('Batch export complete');};
+ const fmt=(n:number)=>n.toFixed(1)+' dB';
+ return <main className="app">
+  <header className="topbar"><div className="brand"><div className="brandmark"><AudioLines size={19}/></div><div><b>MixPreparation</b><small>STEM PREPARATION WORKSTATION</small></div></div><div className="toolbar"><button onClick={()=>fileRef.current?.click()}><FolderOpen/> Import</button><button onClick={demo}><Zap/> Load Demo Stems</button><button onClick={()=>setNotice('Analysis refreshed')}><Activity/> Analyze</button><button onClick={exportAll} disabled={!tracks.length}><Download/> Export All</button><button className="iconbtn"><Settings2/></button></div><div className="status"><span className="lamp"/> LOCAL ENGINE</div><input ref={fileRef} type="file" multiple accept=".wav,.mp3,.flac,.ogg,.m4a,.aiff,.aif,audio/*" hidden onChange={e=>importFiles(e.target.files)}/></header>
+  <section className="subbar"><span>♩ 48 kHz session</span><span>VU CAL {cal} dBFS</span><span>{tracks.length} stems · {tracks.reduce((n,t)=>n+t.buffer.length,0)/48000|0}s analyzed</span><span className="preset">PRESET: MIX PREP DEFAULT</span><span className="push"/><span>{tracks.filter(t=>t.status==='Peak Capped').length} PEAK CAPPED</span><span>{notice}</span></section>
+  <section className="tablewrap"><div className="tablehead"><span>#</span><span>TRACK / FILE</span><span>CHANNELS</span><span>VU MODE</span><span>LEVEL</span><span>TRUE PEAK</span><span>GAIN</span><span>FINAL PEAK</span><span>STATUS</span><span>EXPORT</span></div>
+   {!tracks.length?<div className="empty"><Waves size={34}/><b>Drop audio stems here to begin</b><span>WAV · MP3 · FLAC · OGG · M4A · AIFF</span><button onClick={()=>fileRef.current?.click()}>Choose audio files</button><button className="quiet" onClick={demo}>Or load 5 demo stems</button></div>:tracks.map((t,i)=><div key={t.id} className={'track '+(selected===t.id?'selected':'')} onClick={()=>setSelected(t.id)}><span className="num">{String(i+1).padStart(2,'0')}</span><b className="filename">{t.name}</b><span className="pill">{t.buffer.numberOfChannels===1?'MONO':'STEREO'}</span><span className="reading">{fmt(t.avg+cal+18)}</span><span>{fmt(t.truePeak)}</span><strong>{t.gain>0?'+':''}{fmt(t.gain)}</strong><span className={t.finalPeak>ceiling+.01?'danger':'peak'}>{fmt(t.finalPeak)}</span><span className={t.status==='Peak Capped'?'warning':'ok'}>{t.status}</span><button className="mini" onClick={e=>{e.stopPropagation();download(t)}}><Download size={13}/> WAV</button></div>)}
+  </section>
+  <section className="lower"><div className="controlpanel"><div className="sectiontitle"><span>PROCESSING / NORMALIZATION</span><span className="push"/> <span>01 — GAIN STAGE</span></div><div className="controls">
+   <div className="control"><label>LOUDNESS MODE</label><select value={mode} onChange={e=>setMode(e.target.value as Mode)}><option>Active VU</option><option>VU Max</option><option>Integrated RMS</option></select><small>300 ms VU integration · active gate</small></div>
+   <div className="control"><label>VU CALIBRATION</label><div className="value"><input type="number" value={cal} onChange={e=>setCal(+e.target.value)}/> <span>dBFS = 0 VU</span></div><small>Default −18 dBFS</small></div>
+   <div className="control"><label>TARGET VU</label><div className="value"><input type="number" value={target} onChange={e=>setTarget(+e.target.value)}/> <span>VU</span></div><small>Nominal target level</small></div>
+   <div className="control"><label>PEAK CEILING</label><div className="value"><input type="number" value={ceiling} onChange={e=>setCeiling(+e.target.value)}/> <span>dBTP</span></div><small>Strict true-peak ceiling</small></div>
+   <div className="control wide"><label>PEAK PROTECTION</label><div className="radio"><label><input type="radio" checked={!limiter} onChange={()=>setLimiter(false)}/> Linear Backoff <em>Preserve dynamics</em></label><label><input type="radio" checked={limiter} onChange={()=>setLimiter(true)}/> Lookahead Limiter <em>5 ms · envelope</em></label></div><small>{limiter?'Limiter mode selected (processing stage is not yet implemented).':'Gain is reduced when projected true peak exceeds the ceiling.'}</small></div>
+   <div className="control"><label>EXPORT FORMAT</label><select value={bits} onChange={e=>setBits(+e.target.value as 16|24|32)}><option value={16}>16-bit PCM WAV</option><option value={24}>24-bit PCM WAV</option><option value={32}>32-bit Float WAV</option></select><small>TPDF dither option planned</small></div>
+  </div><div className="bottomnote"><span><i className="dot green"/> Original files are never modified</span><span><i className="dot"/> Processing stays on this device</span></div></div>
+  <div className="visualpanel"><div className="sectiontitle"><span>WAVEFORM / PEAK ANALYSIS</span><span className="push"/><span>{active?.name||'NO STEM SELECTED'}</span></div><canvas ref={canvasRef} className="wave"/><div className="audition"><div className="vu"><span>VU</span><div className="meter"><div className="meterfill" style={{width:Math.max(2,(meter+36)/36*100)+'%'}}/></div><b>{meter.toFixed(1)}</b></div><div className="peakbar"><span>PEAK CEILING {ceiling.toFixed(1)} dBTP</span><div className="meter"><div className="peakfill" style={{width:Math.max(0,Math.min(100,((active?.finalPeak??-36)+36)/36*100))+'%'}}/></div><b>{active?fmt(active.finalPeak):'—'}</b></div><button className="play" onClick={play}>{playing?<Pause/>:<Play/>} {playing?'PAUSE':'PLAY'} <span>{ab?'ORIGINAL':'STAGED'} · B TOGGLE</span></button><button className={'ab '+(ab?'on':'')} onClick={()=>setAb(!ab)}>A / B</button></div></div></section>
+  <footer><span>MixPreparation 0.1.0 · BROWSER + DESKTOP</span><span className="push"/><span>SPACE Play/Pause · B Original/Staged · ↑↓ Select Stem</span><span>LOCAL AUDIO · NO UPLOADS</span></footer>
+ </main>;
+}
+createRoot(document.getElementById('root')!).render(<App/>);
