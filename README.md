@@ -42,7 +42,7 @@ Desktop packaging targets are configured for Windows (NSIS), macOS (DMG), and Li
 
 ## Current prototype
 
-The current UI establishes the TapeLeader-inspired workstation layout: batch track list, normalization controls, waveform panel, A/B audition controls, demo stems, and WAV/ZIP export.
+The current UI establishes the TapeLeader-inspired workstation layout: batch track list, measured dBFS and peak readings, normalization gain calculation, peak guard, waveform panel, A/B audition controls, and WAV/ZIP export.
 
 The audio engine is an early prototype, not yet a standards-certified metering implementation. In particular:
 
@@ -54,7 +54,7 @@ The audio engine is an early prototype, not yet a standards-certified metering i
 ## Target processing specification
 
 - VU calibration default: -18 dBFS = 0 VU.
-- Loudness modes: gated active VU, VU Max, and Integrated RMS.
+- Loudness modes: gated active VU, VU Max, and Integrated RMS; the track list displays measured level in dBFS.
 - Channel-power averaging so mono and dual-mono stems compare consistently.
 - 4× oversampled true-peak ceiling, default -6.0 dBTP.
 - Linear gain backoff as the default peak guard; optional 5 ms lookahead limiter.
