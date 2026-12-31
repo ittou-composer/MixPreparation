@@ -22,10 +22,33 @@ function estimateTruePeak(buffer:AudioBuffer) {
 function analyze(buffer:AudioBuffer, mode:Mode) {
   const {rms,peak}=channelRms(buffer); const truePeak=estimateTruePeak(buffer);
   let measured=db(rms);
-  if(mode==='Active VU'){
-    const frame=Math.max(1,Math.floor(buffer.sampleRate*.3)); let sum=0,n=0;
-    for(let c=0;c<buffer.numberOfChannels;c++){const d=buffer.getChannelData(c); for(let i=0;i+frame<d.length;i+=frame){let e=0;for(let j=i;j<i+frame;j++)e+=d[j]*d[j]; const r=Math.sqrt(e/frame); if(db(r)>-45){sum+=r*r;n++;}}}
-    if(n) measured=db(Math.sqrt(sum/n));
+  if(mode==='Active VU'||mode==='VU Max'){
+    // A conventional VU meter reaches 99% of a steady reading in 300 ms.
+    // A 65 ms one-pole rectifier time constant gives that rise response.
+    // Per-channel envelopes are power-averaged so dual-mono reads like mono.
+    const tau=.065, step=Math.max(1,Math.round(buffer.sampleRate/100));
+    const k=1-Math.exp(-1/(buffer.sampleRate*tau));
+    const channels=Array.from({length:buffer.numberOfChannels},(_,c)=>buffer.getChannelData(c));
+    const env=new Array(buffer.numberOfChannels).fill(0);
+    const sineRmsScale=Math.PI/(2*Math.SQRT2);
+    let activePower=0,activeCount=0,maxLevel=0;
+    for(let i=0;i<buffer.length;i++){
+      let channelPower=0;
+      for(let c=0;c<channels.length;c++){
+        env[c]+=k*(Math.abs(channels[c][i])-env[c]);
+        channelPower+=env[c]*env[c];
+      }
+      if(i%step===0){
+        const level=Math.sqrt(channelPower/channels.length)*sineRmsScale;
+        if(level>maxLevel) maxLevel=level;
+        if(db(level)>-45){activePower+=level*level;activeCount++;}
+      }
+    }
+    if(mode==='VU Max'){
+      if(maxLevel>0) measured=db(maxLevel);
+    }else if(activeCount){
+      measured=db(Math.sqrt(activePower/activeCount));
+    }
   }
   return {avg:measured,peak:db(peak),truePeak};
 }
