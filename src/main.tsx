@@ -23,25 +23,22 @@ function analyze(buffer:AudioBuffer, mode:Mode) {
   const {rms,peak}=channelRms(buffer); const truePeak=estimateTruePeak(buffer);
   let measured=db(rms);
   if(mode==='Active VU'||mode==='VU Max'){
-    // A conventional VU meter reaches 99% of a steady reading in 300 ms.
-    // A 65 ms one-pole rectifier time constant gives that rise response.
-    // Per-channel envelopes are power-averaged so dual-mono reads like mono.
+    // Match MixNormalizer's reference VU path: remove each channel's DC offset,
+    // average absolute channel amplitude, then apply the 65 ms one-pole response.
+    // The envelope is sampled at 100 Hz and scaled by PI/2 (sine peak calibration).
     const tau=.065, step=Math.max(1,Math.round(buffer.sampleRate/100));
     const k=1-Math.exp(-1/(buffer.sampleRate*tau));
     const channels=Array.from({length:buffer.numberOfChannels},(_,c)=>buffer.getChannelData(c));
-    const env=new Array(buffer.numberOfChannels).fill(0);
-    const sineRmsScale=Math.PI/(2*Math.SQRT2);
-    let activeMax=0,maxLevel=0;
+    const dc=channels.map(d=>{let sum=0;for(let i=0;i<d.length;i++)sum+=d[i];return sum/Math.max(1,d.length);});
+    let envelope=0,activeMax=0,maxLevel=0;
     for(let i=0;i<buffer.length;i++){
-      let channelPower=0;
-      for(let c=0;c<channels.length;c++){
-        env[c]+=k*(Math.abs(channels[c][i])-env[c]);
-        channelPower+=env[c]*env[c];
-      }
+      let absoluteAverage=0;
+      for(let c=0;c<channels.length;c++) absoluteAverage+=Math.abs(channels[c][i]-dc[c]);
+      envelope+=k*(absoluteAverage/channels.length-envelope);
       if(i%step===0){
-        const level=Math.sqrt(channelPower/channels.length)*sineRmsScale;
+        const level=envelope*(Math.PI/2);
         if(level>maxLevel) maxLevel=level;
-        // Match MixNormalizer's activity gate: calibrated envelope amplitude > 0.001 (-60 dBFS).
+        // Active VU ignores envelope values at or below -60 dBFS.
         if(level>0.001 && level>activeMax) activeMax=level;
       }
     }
