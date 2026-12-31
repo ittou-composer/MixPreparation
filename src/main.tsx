@@ -31,7 +31,7 @@ function analyze(buffer:AudioBuffer, mode:Mode) {
     const channels=Array.from({length:buffer.numberOfChannels},(_,c)=>buffer.getChannelData(c));
     const env=new Array(buffer.numberOfChannels).fill(0);
     const sineRmsScale=Math.PI/(2*Math.SQRT2);
-    let activePower=0,activeCount=0,maxLevel=0;
+    let activeMax=0,maxLevel=0;
     for(let i=0;i<buffer.length;i++){
       let channelPower=0;
       for(let c=0;c<channels.length;c++){
@@ -41,13 +41,14 @@ function analyze(buffer:AudioBuffer, mode:Mode) {
       if(i%step===0){
         const level=Math.sqrt(channelPower/channels.length)*sineRmsScale;
         if(level>maxLevel) maxLevel=level;
-        if(db(level)>-45){activePower+=level*level;activeCount++;}
+        // Match MixNormalizer's activity gate: calibrated envelope amplitude > 0.001 (-60 dBFS).
+        if(level>0.001 && level>activeMax) activeMax=level;
       }
     }
     if(mode==='VU Max'){
       if(maxLevel>0) measured=db(maxLevel);
-    }else if(activeCount){
-      measured=db(Math.sqrt(activePower/activeCount));
+    }else if(activeMax>0){
+      measured=db(activeMax);
     }
   }
   return {avg:measured,peak:db(peak),truePeak};
